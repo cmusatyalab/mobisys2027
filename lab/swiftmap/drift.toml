@@ -8,7 +8,7 @@ lcs = 9001
 hostname = "drift"
 orchestrator = "100.80.166.79:9000" # gs25456 over Tailscale, so netsim shapes the traffic
 
-# Replays mill_19_front_115_240.mp4 (pushed to drift's files directory) once, from SetDataflow on,
+# Replays mill_19_front_115_265.mp4 (pushed to drift's files directory) once, from SetDataflow on,
 # then sends black frames (no telemetry: never keyframes, never stored). The plugin must outlive
 # the video: its flow carries the NFN status, and the reachback request comes after the clip ends
 [[services]]
@@ -18,7 +18,7 @@ type = "vehicle"
 plugin = "fake_drone"
 package = "https://github.com/cmusatyalab/steeleagle_plugins//drivers/fake_drone@v4_backend_rework"
 [services.plugin.args]
-video = "mill_19_front_115_240.mp4"
+video = "mill_19_front_115_265.mp4"
 no_loop = true
 pad_after = true
 telemetry = true
