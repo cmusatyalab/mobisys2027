@@ -4,7 +4,7 @@
     uv run lab --list     # print what would be written
 
 Each section of the plan with a flow is a directory, nested as the plan's
-headers are (lab/2.1-search/2.1.1-yolo/2.1.1.1-yolo-ed/), with an
+headers are (lab/2-search/2.1-yolo/2.1.2-yolo-crop/), with an
 experiment.toml, its flows, lambda2.toml, and fermi_<experiment>.toml for
 each experiment (one per video or dataset, or per confidence for the recall
 curve). `uv run experiment -r lab` runs them all; see the README.
@@ -14,17 +14,20 @@ the experiments measure with:
 
 - fake_drone logs every frame it publishes (mb/frames.csv on fermi): its
   frame id, capture timestamp and Uriel seq;
-- cliped, detection-crop and patchcore-score log what they queue to send
-  (mb/sent.csv on fermi), with where it was cut from its frame;
+- cliped and detection-crop log what they queue to send (mb/sent.csv on
+  fermi), with where it was cut from its frame;
+- box_rerank's pick on each frame it decides is logged by detection-log
+  (mb/boxes.csv on fermi), and every candidate (mb/candidates.csv);
 - a metrics engine on lambda2 (rx_metrics) sees each frame as it arrives,
   before it is decoded, and logs its size and timestamps (mb/rx.csv), and
   one at the end of the pipeline (sink_metrics, mb/sink.csv) does the same;
 - the runner measures fermi's power and netsim's bytes.
 
 `uv run analyze` turns these into results/. The malicious profile's
-failpoints come from labels/<source>.json, made with
-`uv run label`; until a source is labeled, the failpoints found earlier from
-cliped's TP/TN labels are used.
+failpoints come from labels/<source>.json (`uv run label`): the link is cut
+while one of the experiment's failpoint classes is in view. Sections with a
+_Script_ (1-bench, 3.1-sota) are not run by the runner: their scripts are in
+their directories.
 """
 
 from __future__ import annotations
@@ -44,6 +47,9 @@ LOG_DIR = "mb"  # in each daemon's files directory: the logs collected after eac
 # Every profile but these is run on the plain experiment; these get GRACE_S of
 # grace and black padding after the video, as the separate <source>_lossy experiment
 LOSSY = ("intermittent", "malicious")
+# Classes in labels/: the search targets, and the tracking ones
+DOG = "dog"
+ROBODOG = "robotic dog"
 DEFAULT_PROFILES = ("normal", "limited", "degraded", "intermittent")
 ALL_PROFILES = (*DEFAULT_PROFILES, "malicious")
 IMAGE_FPS = 10.0
@@ -55,17 +61,44 @@ GRACE_S = 60
 # Seconds the runner waits for the engines to load before starting the video,
 # for experiments with a CLIP engine: cliped is listed as running ~10-20 s
 # before it can score a frame on fermi (torch import, MobileCLIP, the HTP
-# graph), and without it missed the start of every video
-WARMUP_S = 30
-CLIP_PLUGINS = frozenset({"cliped", "box_rerank"})
-# The stream 2.1.1.1 (YOLO early discard) sends, by netsim profile: 480p on
-# normal's 2-3 Mbps, 240p on the slower ones
-ED_RESOLUTION = {"normal": "480p", "other": "240p"}
+# graph), and without it missed the start of every video. The plan gives 20 s
+WARMUP_S = 20
+CLIP_PLUGINS = frozenset({"clic_tile_search", "clic_box_rerank", "clic_smart_search"})
+# The end hook of every experiment with a CLIP engine: copies the verifier's and the engine's logs
+# into the trial directory (logs/), on lambda2
+SAVE_LOGS = "/root/mobisys2027/scripts/save_logs.sh"
+# What the verifier (Qwen3-VL, temperature 0) turns each reference image into,
+# the text it sends in its prompt heartbeat: by image_mode, its kind ("class")
+# or a description ("descriptive"). Asked once, Nov 22, with the verifier's own
+# code (twice each, the same). Where cliped or box_rerank follows the verifier
+# (ignore_new off), it starts on this text, so the first heartbeat changes
+# nothing and it needn't wait for it: the verifier only describes its image once
+# it has a first input.
+VERIFIER_TEXT = {
+    "mannequin.jpeg": "Mannequin in dark green shirt and black pants with white stripes",  # descriptive
+    "red_shirt.png": "Person in red shirt and dark shorts walking",  # descriptive
+    "gray_shirt.png": "Man in light blue shirt and dark pants walking",  # descriptive
+    "robodog.webp": "a quadruped robot dog",  # class
+}
+# The tracking experiments' warmup (plan: 20 s), for box_rerank's CLIP
+TRACK_WARMUP_S = 20
 # YOLO26-M at 640x384, quantized for the HTP, fine-tuned on COCO plus the
 # robotic dog (yolo26-dog-qnn, built 2026-11-17): every experiment's YOLO but
 # 1.2.4's; its 81 class names are in the .labels beside it. It replaced the
 # stock 640x640 small model (libs640_v26_quant.so)
 SEARCH_MODEL = "libcoco81_yolo26m_640x384_quant.so"
+# Every YOLO search experiment (2.1): YOLO26-XL at 640x384, quantized, COCO +
+# robotic dog (person is class 0, as in COCO)
+SEARCH_XL_MODEL = "libcoco81_yolo26x_640x384_quant.so"
+# The tracking experiments' YOLO in front of box_rerank (3.2): YOLO26-S at
+# 640x384 fine-tuned on the robotic dog alone (its one class, "robotic dog").
+# S replaced M on Nov 21: as accurate on dog_track and ~30% more frames decided
+ROBODOG_MODEL = "librobodog_yolo26s_640x384_quant.so"
+# 3.3's YOLO in front of box_rerank: YOLO26-S at 640x384, COCO + robotic dog
+TRACK_COCO_MODEL = "libcoco81_yolo26s_640x384_quant.so"
+# 2.2.4's YOLO in front of box_rerank: YOLOE-26X prompt-free, objectness only (one class, "object"), at
+# 640x384. Its score is sigmoid(objectness) * 640, so 0.64 is objectness 0.001
+PF_OBJ_MODEL = "libyoloe26x_pf_obj640_640x384_quant.so"
 # 1.2.4's models, in the daemon's models directory: the stock 640x640 small
 # model the experiments used before SEARCH_MODEL, then the YOLO26 sizes
 # fine-tuned on COCO plus the robotic dog, at 640x384
@@ -99,12 +132,11 @@ class Source:
     frames: int = 0
     fps: float = 30000 / 1001
     target: str = L.MANNEQUIN
-    # Failpoints from cliped's TP/TN labels, used until labels/<name>.json exists
-    fallback_failpoints: list = field(default_factory=list)
+    label: str = ""  # labels/<label>.json, by default labels/<name>.json
 
     @property
     def labels(self) -> L.Labels | None:
-        return L.try_load(self.name)
+        return L.try_load(self.label or self.name)
 
     @property
     def duration(self) -> float | None:
@@ -113,41 +145,80 @@ class Source:
             return lab.frames / lab.fps
         return self.frames / self.fps if self.frames else None
 
-    def failpoints(self):
-        lab = self.labels
-        if lab is not None and lab.target_frames():
-            return L.failpoints(lab)
-        return self.fallback_failpoints
 
 
 SOURCES = {
     s.name: s
     for s in [
-        Source("parkinglot", "parkinglot.mp4", "video", 2590, fallback_failpoints=[[48.6, 16.8]]),
-        Source("traintrack", "traintrack.mp4", "video", 2844, fallback_failpoints=[[21.2, 8.4], [61.1, 21.4]]),
-        Source("street", "street.mp4", "video", 3053, fallback_failpoints=[[39.1, 12.6], [68.9, 12.8]]),
-        Source("field", "field.mp4", "video"),
-        Source("wisard", "wisard", "images", 264, fps=IMAGE_FPS, target=L.PERSON),
+        Source("parkinglot", "parkinglot.mp4", "video", 2590),
+        Source("traintrack", "traintrack.mp4", "video", 2844),
+        Source("street", "street.mp4", "video", 3053),
         Source("sard", "sard", "images", 1144, fps=IMAGE_FPS, target=L.PERSON),
+        # A sample of the full WiSARD dataset (one flight site, Mt Erie Enterprise, VIS_0003): 264 labeled
+        # images, 10 fps; the full ~56k-image dataset is blocked by a Google Drive download quota as of
+        # 2026-11-26
+        Source("wisard", "wisard", "images", 264, fps=IMAGE_FPS, target=L.PERSON),
+        # 5 sequences picked from the full WiSARD dataset for high altitude + dense occlusion across
+        # varied terrain (1 snow, 3 forest, 1 coastline); forest3 (Karen_Inspire_VIS) is restricted to
+        # its dense-canopy tail (raw frames 1700-2226), the rest of that flight is open scrub/staging
+        Source("snow", "snow", "images", 517, fps=IMAGE_FPS, target=L.PERSON),
+        Source("forest1", "forest1", "images", 273, fps=IMAGE_FPS, target=L.PERSON),
+        Source("forest2", "forest2", "images", 945, fps=IMAGE_FPS, target=L.PERSON),
+        Source("forest3", "forest3", "images", 527, fps=IMAGE_FPS, target=L.PERSON),
+        Source("coast", "coast", "images", 897, fps=IMAGE_FPS, target=L.PERSON),
         # MMLA: four African painted dog clips spliced into zebra and giraffe
-        # footage, 5% dog (scripts/prepare_datasets.py's MMLA_CLIPS)
-        Source("mmla", "mmla", "images", 4000, fps=IMAGE_FPS, target="dog"),
-        # person_track (a Parrot ANAFI flight: patrol, then tracking a person in a
-        # red hoodie), its first tracking section cut out and encoded at 720p
-        # (libx264 CRF 18, 30-frame GOP, no B-frames); the re-encode drops the
-        # ANAFI telemetry track, so the fake drone sends no telemetry.
-        # 2:30-6:10 of the original; it half-starts tracking at ~3:00, goes back
-        # to patrolling, and tracks fully from 5:06 (t = 156 s). The second
-        # section (7:00-9:10, person_track_2.mp4) was dropped: the hoodie is in
-        # view too briefly before tracking for inference to recognize it
-        Source("person_track_1", "person_track_1.mp4", "video", 6594, target=L.PERSON),
-        # A Parrot ANAFI search-and-rescue flight (1080p, 225.7 s), from
-        # lambda's videos/; pushed by hand to heisenberg, which runs it
-        Source("sandr_test", "sandr_test.mp4", "video", 6764, target=L.PERSON),
+        # footage, 5% dog (scripts/prepare_datasets.py's MMLA_CLIPS), cut to
+        # 3 minutes (mmla_3min): the middle 45% of each zebra/giraffe clip and
+        # the middle 22-23 frames of each dog clip, so still 4 dog occurrences
+        # and 5% dog (90 of 1800 frames); symlinks into mmla/ on fermi
+        Source("mmla", "mmla_3min", "images", 1800, fps=IMAGE_FPS, target=DOG, label="mmla_3min"),
+        # Tracking (lambda's videos/): a drone following one robotic dog, with a
+        # second one about (labeled "other dog"); 1080p, 60 s
+        Source("dog_track", "dog_track.mp4", "video", 1799, target=ROBODOG),
+        # Instance gating: two people (red and gray shirts) among others, 720p;
+        # each video has a label file per person, the same video uploaded
+        Source("tunnel_720p", "tunnel_720p.mp4", "video", 3988, target="red shirt"),
+        Source("tunnel_gray_720p", "tunnel_720p.mp4", "video", 3988, target="gray shirt"),
+        Source("ric_back_720p", "ric_back_720p.mp4", "video", 2639, target="red shirt"),
+        Source("ric_back_gray_720p", "ric_back_720p.mp4", "video", 2639, target="gray shirt"),
+        # NOMAD (WACV'24) a30 videos, one actor partly hidden by trees, 5.4K downscaled to 720p: nomad1-5 =
+        # Actor006-010. labels/nomadN.json: NOMAD's 85 sparse boxes (nomadN_sparse.json) filled in by tracking
+        # and a two-pass manual review, with "hidden" and "ignore" frame lists
+        *[Source(f"nomad{i}", f"nomad{i}.mp4", "video", n, target=L.PERSON)
+          for i, n in enumerate((2644, 3598, 3484, 2314, 1538), 1)],
+        # MOBDrone (ICIAP'22) man-overboard test videos at 30 m, 1920x1012 re-encoded to 1280x674, every frame annotated (person, boat,
+        # surfboard, wood, life_buoy): mobdrone1-3 = DJI_0804_0005_30m, DJI_0804_0011_30m_1, DJI_0804_0015_30m
+        *[Source(f"mobdrone{i}", f"mobdrone{i}.mp4", "video", n, target=L.PERSON)
+          for i, n in enumerate((1404, 1819, 3378), 1)],
+        # 2:18-5:55 of the field flight (intermittent1.MP4), 1280x720: labels/field_search.json has only the
+        # reference mannequin (mannequin.jpeg), on its two passes (frames 246-478, 1939-2046), from YOLOE-26X
+        # person boxes (scripts/field_labels.py); the other mannequin, at ~2550-2650, is not the target
+        Source("field_search", "field_search.mp4", "video", 6504),
     ]
 }
-VIDEOS3 = ("parkinglot", "traintrack", "street")
-SEARCH5 = (*VIDEOS3, "wisard", "sard")
+NOMAD = tuple(f"nomad{i}" for i in range(1, 6))
+SHORTLIST = ("snow", "forest1", "forest2", "forest3", "coast")
+MOBDRONE = tuple(f"mobdrone{i}" for i in range(1, 4))
+# The plan's search datasets: YOLO's (2.1), and cliped's text prompt (2.2.1, 2.2.2), which adds mmla
+SEARCH = ("sard", *NOMAD, *MOBDRONE)
+CLIP_SEARCH = (*SEARCH, "mmla")
+# Malicious cuts the link while a target is in view: every search dataset but sard (no NDCR, no malicious)
+MALICIOUS = (*NOMAD, *MOBDRONE, "mmla", "field_search")
+# cliped's tiles: 140 px (stride 105) for NOMAD's small, half-hidden actor, else the default 200 (stride 150)
+TILE = {s: (140, 105) for s in (*NOMAD, *SHORTLIST)}
+
+
+def failpoints_of(src: Source, classes) -> list[list[float]]:
+    """netsim failpoints cutting the link while any of `classes` is in view
+    (labels.failpoints, for several classes): each run of such frames, padded
+    1 s each side, overlapping ones merged."""
+    lab = src.labels
+    if lab is None:
+        return []
+    keep = {f: [b for b in bs if b[0] in classes] for f, bs in lab.boxes.items()}
+    view = L.Labels(lab.source, lab.kind, lab.fps, lab.frames, classes[0], lab.width, lab.height,
+                    boxes={f: [(classes[0], *b[1:]) for b in bs] for f, bs in keep.items() if bs})
+    return L.failpoints(view)
 
 
 # ---- TOML -------------------------------------------------------------------------
@@ -255,14 +326,18 @@ def drone(src: Source, pad: bool) -> Service:
                            + ("; hardware decoder" if src.kind == "video" else ""))
 
 
-def qnn(confidence=None, person=True, early_discard=True, model=None) -> Service:
-    """detection-qnn running `model`, by default SEARCH_MODEL."""
+def qnn(confidence=None, person=True, early_discard=True, model=None, classes=None,
+        nms_iou_threshold=None) -> Service:
+    """detection-qnn running `model`, by default SEARCH_MODEL; keeping only
+    `classes` (default: person, if `person`)."""
     args: dict = {}
     if model:
         # A .so in the daemon's models directory; its class names are read from
         # the <model>.labels beside it, if there is one
         args["model"] = model
-    if person:
+    if classes:
+        args["only_classes"] = list(classes)
+    elif person:
         args["only_classes"] = ["person"]
     if early_discard:
         args["early_discard"] = True
@@ -270,8 +345,12 @@ def qnn(confidence=None, person=True, early_discard=True, model=None) -> Service
         # NMS drops boxes under its own score threshold, so it follows the confidence
         args["confidence"] = confidence
         args["nms_score_threshold"] = confidence
+    if nms_iou_threshold is not None:
+        args["nms_iou_threshold"] = nms_iou_threshold
     what = "early discard of frames with no person" if early_discard else "every frame forwarded"
-    comment = f"YOLO26 on the HTP (detection-qnn, COCO){': ' + what if args else ''}"
+    names = {SEARCH_XL_MODEL: "YOLO26-XL 640x384, COCO + robotic dog", ROBODOG_MODEL: "YOLO26-S 640x384, robotic dog only",
+             TRACK_COCO_MODEL: "YOLO26-S 640x384, COCO + robotic dog", PF_OBJ_MODEL: "YOLOE-26X 640x384, objectness only"}
+    comment = f"YOLO26 on the HTP (detection-qnn, {names.get(model, 'COCO')}){': ' + what if args else ''}"
     if not model:
         args = {"model": SEARCH_MODEL, **args}
         comment = comment.replace("(detection-qnn, COCO)", "(detection-qnn, YOLO26-M 640x384, COCO + robotic dog)")
@@ -331,11 +410,11 @@ def rfdetr(confidence=None, person=False, crops=False, early_discard=False, name
                    comment="RF-DETR 2XLarge on lambda2's GPU (torch for CUDA 12.6)")
 
 
-def crop(verifier: str) -> Service:
+def crop(verifier: str, cls: str = "person") -> Service:
     return Service("reduce", "detection-crop", "engines/detection-crop", {
-        "detector": "yolo", "class": "person", "verifier": verifier, "log_sent": f"{LOG_DIR}/sent.csv",
+        "detector": "yolo", "class": cls, "verifier": verifier, "log_sent": f"{LOG_DIR}/sent.csv",
         **SEND_QUEUE,
-    }, comment=f"Crops each frame to yolo's best person; queued until {verifier} has the crop; logs each crop")
+    }, comment=f"Crops each frame to yolo's best {cls}; queued until {verifier} has the crop; logs each crop")
 
 
 H264_DECODER = Service("h264_decoder", "decoder", "defaults/h264")
@@ -365,6 +444,10 @@ class Exp:
     outage_note: str = ""
     # Commands run at points of each trial ([experiments.hooks]): hook -> argv
     hooks: dict[str, list[str]] = field(default_factory=dict)
+    # The classes whose being in view cuts the link on malicious (default: the
+    # source's target)
+    fail_classes: tuple = ()
+    warmup: int | None = None  # default: WARMUP_S with a CLIP engine, else none
 
     def toml(self) -> str:
         src = self.source
@@ -375,7 +458,9 @@ class Exp:
         if src.kind == "images" and d:
             frames = src.labels.frames if src.labels else src.frames
             lines.append(f"duration = {round(d, 2)}  # {frames} frames at {src.fps:g} fps")
-        if any(s.plugin in CLIP_PLUGINS for s in self.fermi):
+        if self.warmup is not None:
+            lines.append(f"warmup = {self.warmup}  # for CLIP to load before the first frame")
+        elif any(s.plugin in CLIP_PLUGINS for s in self.fermi):
             lines.append(f"warmup = {WARMUP_S}  # for CLIP to load before the first frame")
         if self.lossy:
             lines.append(f"grace = {GRACE_S}  # for reintegration to finish")
@@ -384,17 +469,22 @@ class Exp:
         lines += ["[experiments.netsim]", f"profiles = {toml_value(list(self.profiles))}",
                   'interface = "tailscale0"', "port = 9001", f"trials = {self.trials}"]
         if "malicious" in self.profiles:
-            fp = src.failpoints()
+            classes = self.fail_classes or (src.target,)
+            fp = failpoints_of(src, classes)
             if not fp:
                 raise SystemExit(f"{self.name}: malicious needs failpoints; label {src.name} first")
-            lines.append(f"failpoints = {toml_value(fp)}  # while the {src.target} is in view, padded 1 s")
+            lines.append(f"failpoints = {toml_value(fp)}  # while a {' or '.join(classes)} is in view, padded 1 s")
         if "outage" in self.profiles:
             if not self.outage:
                 raise SystemExit(f"{self.name}: outage needs failpoints")
             lines.append(f"failpoints = {toml_value(self.outage)}  # {self.outage_note}")
-        if self.hooks:
+        hooks = dict(self.hooks)
+        if any(s.plugin in CLIP_PLUGINS for s in self.fermi):
+            # The daemons overwrite the plugin logs each trial: keep them with it
+            hooks.setdefault("end", [SAVE_LOGS])
+        if hooks:
             lines.append("[experiments.hooks]")
-            lines += [f"{k} = {toml_value(v)}" for k, v in self.hooks.items()]
+            lines += [f"{k} = {toml_value(v)}" for k, v in hooks.items()]
         return "\n".join(lines)
 
 
@@ -449,7 +539,7 @@ class Dir:
                 text += ["[[uploads]]", f'file = "{u[0]}"', f'push_as = "{u[1]}"']
             else:
                 text += ["[[uploads]]", f'file = "{u}"']
-        for s in sources:
+        for s in {s.upload: s for s in sources}.values():
             note = (f"already in {edge}'s files directory (videos/ has a copy for its length)" if s.kind == "video"
                     else f"a directory of images already in {edge}'s files directory (scripts/prepare_datasets.py)")
             text += [f"[[uploads]] # {note}", f'file = "{s.upload}"', "no_upload = true"]
@@ -481,387 +571,474 @@ def targets_of(src: Source, wanted: tuple) -> tuple:
     return tuple(t for t in wanted if t == src.target) or (src.target,)
 
 
-def per_source(sources, profiles, fermi_for, *, lossy_split=True, malicious_only=VIDEOS3, targets=ANYONE):
+
+
+def per_source(sources, profiles, fermi_for, *, malicious_only=MALICIOUS, targets=ANYONE, fail_classes=None,
+               trials=TRIALS, warmup=None):
     """An experiment per source: <source> for the profiles not in LOSSY, and
     <source>_lossy, with grace and padding, for those in it. A source not in
     `malicious_only` skips malicious. `targets` are the classes that count as
-    found."""
+    found; `fail_classes(src)` the classes malicious cuts the link on (default:
+    the source's target)."""
     exps = []
     for name in sources:
         src = SOURCES[name]
         ps = tuple(p for p in profiles if p != "malicious" or name in malicious_only)
-        if "malicious" in ps and not src.failpoints():
+        fc = tuple(fail_classes(src)) if fail_classes else (src.target,)
+        if "malicious" in ps and not failpoints_of(src, fc):
             WARNINGS.add(f"warning: {name} has no labels to place malicious's failpoints; leaving malicious "
                          f"out until `uv run label {name}` and `uv run lab` are run")
             ps = tuple(p for p in ps if p != "malicious")
-        plain = tuple(p for p in ps if p not in LOSSY) if lossy_split else ps
-        lossy = tuple(p for p in ps if p in LOSSY) if lossy_split else ()
+        plain = tuple(p for p in ps if p not in LOSSY)
+        lossy = tuple(p for p in ps if p in LOSSY)
         found = targets_of(src, targets)
+        common = dict(targets=found, fail_classes=fc, trials=trials, warmup=warmup)
         if plain:
-            exps.append(Exp(name, src, plain, fermi_for(src, False), targets=found))
+            exps.append(Exp(name, src, plain, fermi_for(src, False), **common))
         if lossy:
-            exps.append(Exp(f"{name}_lossy", src, lossy, fermi_for(src, True), lossy=True, targets=found))
+            exps.append(Exp(f"{name}_lossy", src, lossy, fermi_for(src, True), lossy=True, **common))
     return exps
 
 
-def microbenchmarks() -> list[Dir]:
-    src = SOURCES["parkinglot"]
-    local = Dir(
-        "1.2-microbenchmarks/1.2.1-local", "1.2.1 local: YOLO (QNN) on fermi, nothing sent",
-        {"flow.toml": flow_toml([("vehicle.rgb", "local.yolo"), ("local.yolo", "local.sink_metrics")],
-                                "rgb -> yolo (QNN) -> sink_metrics, all on fermi")},
-        [], [Exp("parkinglot", src, ("normal",),
-                 [drone(src, False), qnn(person=False, early_discard=False), metrics("sink_metrics", False)])])
-    remote = Dir(
-        "1.2-microbenchmarks/1.2.2-remote", "1.2.2 remote: H.264 to lambda2, RF-DETR 2XL there",
-        {"flow.toml": flow_toml([
-            ("vehicle.rgb", "local.h264_encoder"), ("local.h264_encoder", "remote.rx_metrics"),
-            ("remote.rx_metrics", "remote.h264_decoder"), ("remote.h264_decoder", "remote.rfdetr"),
-            ("remote.rfdetr", "remote.sink_metrics")],
-            "rgb -> h264_encoder ==network==> rx_metrics -> h264_decoder -> rfdetr -> sink_metrics (lambda2)")},
-        [metrics("rx_metrics", True), H264_DECODER, rfdetr(), metrics("sink_metrics", False)],
-        [Exp("parkinglot", src, ("normal",), [drone(src, False), h264_encoder()])])
-    fusion = Dir(
-        "1.2-microbenchmarks/1.2.3-fusion", "1.2.3 fusion: YOLO (QNN) on fermi and RF-DETR 2XL on lambda2, fused on fermi",
-        {"flow.toml": flow_toml([
-            ("vehicle.rgb", "local.yolo"), ("local.yolo", "local.local_metrics"),
-            ("vehicle.rgb", "local.h264_encoder"), ("local.h264_encoder", "remote.rx_metrics"),
-            ("remote.rx_metrics", "remote.h264_decoder"), ("remote.h264_decoder", "remote.rfdetr"),
-            ("remote.rfdetr", "remote.sink_metrics"), ("vehicle.rgb", "local.fusion")],
-            "rgb -> yolo -> local_metrics (fermi); rgb -> h264_encoder ==network==> rx_metrics -> h264_decoder "
-            "-> rfdetr -> sink_metrics (lambda2); rgb -> fusion (fermi) fuses yolo's and rfdetr's results")},
-        [metrics("rx_metrics", True), H264_DECODER, rfdetr(), metrics("sink_metrics", False)],
-        [Exp("parkinglot", src, ("normal",), [
-            drone(src, False), qnn(person=False, early_discard=False),
-            Service("local_metrics", "metrics", "engines/metrics", {"csv_path": f"{LOG_DIR}/local.csv"},
-                    comment="Logs each frame yolo finishes"),
-            h264_encoder(),
-            Service("fusion", "fusion_detection", "engines/fusion", {"local": "yolo", "remote": "rfdetr"},
-                    comment="Fuses yolo's and rfdetr's detections of each frame"),
-        ])])
-    for d in (local, remote, fusion):
-        for e in d.exps:
-            e.trials = 3
-    # 1.2.1 with each YOLO26 size: rgb -> yolo -> sink_metrics, plus yolo_log
-    # to record what each model detects (a check that it detects at all)
-    sizes = Dir(
-        "1.2-microbenchmarks/1.2.4-local-yolo26-sizes",
-        "1.2.4 local: YOLO26 n/s/m/l (QNN, 640x384, COCO + robotic dog) on fermi, nothing sent",
-        {"flow.toml": flow_toml([("vehicle.rgb", "local.yolo"), ("local.yolo", "local.sink_metrics"),
-                                 ("vehicle.rgb", "local.yolo_log")],
-                                "rgb -> yolo (QNN) -> sink_metrics, all on fermi; rgb -> yolo_log")},
-        [], [Exp(f"parkinglot_{tag}", src, ("normal",),
-                 [drone(src, False), qnn(person=False, early_discard=False, model=model), yolo_log(),
-                  metrics("sink_metrics", False)], trials=3)
-             for tag, model in YOLO26_SIZES.items()])
-    return [local, remote, fusion, sizes]
+# ---- 2 search --------------------------------------------------------------------------
+
+SEARCH_CONF = 0.1  # 2.1.2, 2.1.3
 
 
 def yolo() -> list[Dir]:
-    base = "2.1-search/2.1.1-yolo"
-    rx_h264 = [("local.h264_encoder", "remote.rx_metrics"), ("remote.rx_metrics", "remote.h264_decoder")]
-    # Every YOLO flow also sends each frame it admits to yolo_log, which logs
-    # the frames yolo processed (mb/scored.csv), for effective recall
+    base = "2-search/2.1-yolo"
+    # Every YOLO flow also sends each frame to yolo_log, which logs the frames
+    # yolo processed (mb/scored.csv), for effective recall
     log_edge = ("vehicle.rgb", "local.yolo_log")
-    ed_flow = flow_toml([("vehicle.rgb", "local.yolo"), ("local.yolo", "local.h264_encoder"), *rx_h264, log_edge],
-                        "rgb -> yolo (early discard) -> h264_encoder ==network==> rx_metrics -> h264_decoder (lambda2); "
-                        "rgb -> yolo_log")
-    # Early discard sends whole frames, so the stream is rescaled after yolo
-    # (which still sees the full frame) to fit the link: at full resolution an
-    # H.264 frame is ~50-200 KB, and with one in flight a 2-3 Mbps link
-    # delivered ~1-2 of them a second
-    def ed_fermi(src, pad, resolution):
-        return [drone(src, pad), qnn(0.5), yolo_log(),
-                rescale(resolution, f"Rescales the frames yolo keeps to a {resolution} stream"), h264_encoder()]
-
-    ed_exps = per_source(SEARCH5, DEFAULT_PROFILES, lambda s, pad: ed_fermi(s, pad, ED_RESOLUTION["normal"]),
-                         lossy_split=False)
-    for e in ed_exps:
-        e.fermi_by_profile = {p: ed_fermi(e.source, e.lossy, ED_RESOLUTION.get(p, ED_RESOLUTION["other"]))
-                              for p in e.profiles}
-    ed = Dir(f"{base}/2.1.1.1-yolo-ed",
-             f"2.1.1.1 YOLO early discard (person, conf 0.5), H.264 at {ED_RESOLUTION['normal']} on normal, "
-             f"{ED_RESOLUTION['other']} on the rest",
-             {"flow.toml": flow_toml(
-                 [("vehicle.rgb", "local.yolo"), ("local.yolo", "local.rescale"), ("local.rescale", "local.h264_encoder"),
-                  *rx_h264, log_edge],
-                 "rgb -> yolo (early discard) -> rescale -> h264_encoder ==network==> rx_metrics -> h264_decoder (lambda2); "
-                 "rgb -> yolo_log")},
-             [metrics("rx_metrics", True), H264_DECODER], ed_exps)
-
+    rx_h264 = [("local.h264_encoder", "remote.rx_metrics"), ("remote.rx_metrics", "remote.h264_decoder")]
+    curve_flow = flow_toml([("vehicle.rgb", "local.yolo"), ("local.yolo", "local.h264_encoder"), *rx_h264, log_edge],
+                           "rgb -> yolo (early discard) -> h264_encoder ==network==> rx_metrics -> h264_decoder "
+                           "(lambda2); rgb -> yolo_log")
+    # 0.01, then 0.1 ... 1.0
     confs = [0.01, *[round(0.1 * k, 1) for k in range(1, 11)]]
     curve_exps = []
-    for name in SEARCH5:
+    for name in ("sard", "nomad5", "mobdrone3"):
         src = SOURCES[name]
         for c in confs:
             curve_exps.append(Exp(f"{name}_c{int(round(c * 100)):03d}", src, ("none",),
-                                  [drone(src, False), qnn(c), yolo_log(), h264_encoder()], trials=1,
-                                  targets=targets_of(src, ANYONE)))
-    curve = Dir(f"{base}/2.1.1.2-yolo-recall-curve",
-                "2.1.1.2 YOLO early discard recall curve: confidence 0.01, 0.1 ... 1.0, unshaped link",
-                {"flow.toml": ed_flow}, [metrics("rx_metrics", True), H264_DECODER], curve_exps)
+                                  [drone(src, False), qnn(c, model=SEARCH_XL_MODEL), yolo_log(), h264_encoder()],
+                                  trials=1, targets=targets_of(src, ANYONE)))
+    curve = Dir(f"{base}/2.1.1-yolo-recall-curve",
+                "2.1.1 YOLO26-XL early discard recall curve: confidence 0.01, 0.1 ... 1.0, unshaped link",
+                {"flow.toml": curve_flow}, [metrics("rx_metrics", True), H264_DECODER], curve_exps)
+
+    # mmla isn't in SEARCH (it's person-only); 2.1.0/2.1.2/2.1.3 also run it against "dog" (COCO's own
+    # class, SEARCH_XL_MODEL already includes it) as a YOLO-only comparison point for the smart-search work
+    def yolo_classes(s) -> list[str]:
+        return [DOG] if s.name == "mmla" else ["person"]
+
+    ED_SOURCES = (*SEARCH, "mmla")
+
+    # The curve's full-frame early discard at SEARCH_CONF on every video (the curve has one per dataset), for the
+    # paper's early discard table
+    ed = Dir(f"{base}/2.1.0-yolo-early-discard",
+             f"2.1.0 YOLO26-XL early discard of whole frames (conf {SEARCH_CONF}), H.264, every video, unshaped link",
+             {"flow.toml": curve_flow}, [metrics("rx_metrics", True), H264_DECODER],
+             per_source(ED_SOURCES, ("none",),
+                        lambda s, pad: [drone(s, pad), qnn(SEARCH_CONF, model=SEARCH_XL_MODEL, classes=yolo_classes(s)),
+                                        yolo_log(), h264_encoder()],
+                        trials=1, targets=(*ANYONE, DOG)))
 
     crop_rx = [("local.webp_encoder", "remote.rx_metrics"), ("remote.rx_metrics", "remote.webp_decoder")]
+
+    def crop_fermi(s, pad):
+        cls = yolo_classes(s)
+        return [drone(s, pad), qnn(SEARCH_CONF, model=SEARCH_XL_MODEL, classes=cls), yolo_log(),
+                crop("webp_decoder", cls[0]), webp_encoder()]
+
     crop_dir = Dir(
-        f"{base}/2.1.1.3-yolo-crop", "2.1.1.3 YOLO early discard + crop to the best person, WebP",
+        f"{base}/2.1.2-yolo-crop", f"2.1.2 YOLO26-XL early discard + crop to the best person (conf {SEARCH_CONF}), WebP",
         {"flow.toml": flow_toml([("vehicle.rgb", "local.yolo"), ("local.yolo", "local.reduce"),
                                  ("local.reduce", "local.webp_encoder"), *crop_rx, log_edge],
-                                "rgb -> yolo -> reduce (crop) -> webp_encoder ==network==> rx_metrics -> webp_decoder (lambda2); "
-                                "rgb -> yolo_log")},
+                                "rgb -> yolo -> reduce (crop) -> webp_encoder ==network==> rx_metrics -> webp_decoder "
+                                "(lambda2); rgb -> yolo_log")},
         [metrics("rx_metrics", True), WEBP_DECODER],
-        per_source(SEARCH5, DEFAULT_PROFILES,
-                   lambda s, pad: [drone(s, pad), qnn(0.5), yolo_log(), crop("webp_decoder"), webp_encoder()],
-                   lossy_split=False))
+        per_source(ED_SOURCES, ALL_PROFILES, crop_fermi, targets=(*ANYONE, DOG)))
 
     # reduce is a dead end: only its reintegration producer sends crops
-    reint_edges = [("vehicle.rgb", "local.yolo"), ("local.yolo", "local.reduce"),
-                   ("local.reduce.reintegration", "local.webp_encoder"), *crop_rx, log_edge]
     reint = Dir(
-        f"{base}/2.1.1.4-yolo-reintegration", "2.1.1.4 YOLO early discard + crop + prioritized reintegration, WebP",
-        {"flow.toml": flow_toml(reint_edges, "rgb -> yolo -> reduce (a dead end); "
-                                             "reduce.reintegration -> webp_encoder ==network==> rx_metrics -> webp_decoder; "
-                                             "rgb -> yolo_log")},
+        f"{base}/2.1.3-yolo-reintegration",
+        f"2.1.3 YOLO26-XL early discard + crop (conf {SEARCH_CONF}) + prioritized reintegration, WebP",
+        {"flow.toml": flow_toml([("vehicle.rgb", "local.yolo"), ("local.yolo", "local.reduce"),
+                                 ("local.reduce.reintegration", "local.webp_encoder"), *crop_rx, log_edge],
+                                "rgb -> yolo -> reduce (a dead end); "
+                                "reduce.reintegration -> webp_encoder ==network==> rx_metrics -> webp_decoder; "
+                                "rgb -> yolo_log")},
         [metrics("rx_metrics", True), WEBP_DECODER],
-        per_source(SEARCH5, ALL_PROFILES,
-                   lambda s, pad: [drone(s, pad), qnn(0.5), yolo_log(), crop("webp_decoder"), webp_encoder()]))
-
-    # 2.1.1.5 (the same, verified by RF-DETR 2XL) was folded into 2.1.1.4,
-    # which took over its profiles: YOLO's crops at conf 0.5 already reach ~1.0
-    # precision, so the verifier only lost recall, at every threshold from 0.1
-    # to 0.85 (replayed on the quick run's crops). Recall is what leaves YOLO.
-    return [ed, curve, crop_dir, reint]
-
-
-def change_detection() -> list[Dir]:
-    def fermi(src, pad):
-        return [
-            drone(src, pad),
-            Service("rescale", "rescale", "engines/rescale", {"resolution": "720p"},
-                    comment="patchcore takes 1280x720 frames"),
-            Service("embed", "embed", "engines/patchcore-embed", comment="PatchCore's backbone on the HTP"),
-            Service("score", "score", "engines/patchcore-score", {
-                "threshold_meta": "models/gravel_meta.pt", "faiss_index": "models/gravel.faiss",
-                "verifier": "h264_decoder", "log_sent": f"{LOG_DIR}/sent.csv",
-                "log_scored": f"{LOG_DIR}/scored.csv", **SEND_QUEUE},
-                comment="Queues anomalous frames for its reintegration, each until h264_decoder has it; logs "
-                        "each frame scored and each one queued"),
-            h264_encoder(),
-        ]
-
-    return [Dir(
-        "2.1-search/2.1.2-change-detection", "2.1.2 change detection: PatchCore, reintegration, H.264",
-        {"flow.toml": flow_toml([
-            ("vehicle.rgb", "local.rescale"), ("local.rescale", "local.embed"), ("local.embed", "local.score"),
-            ("local.score.reintegration", "local.h264_encoder"),
-            ("local.h264_encoder", "remote.rx_metrics"), ("remote.rx_metrics", "remote.h264_decoder")],
-            "rgb -> rescale -> embed -> score (a dead end); "
-            "score.reintegration -> h264_encoder ==network==> rx_metrics -> h264_decoder")},
-        [metrics("rx_metrics", True), H264_DECODER],
-        per_source(("field",), ALL_PROFILES, fermi, malicious_only=("field",)),
-    )]
+        per_source(ED_SOURCES, ALL_PROFILES, crop_fermi, targets=(*ANYONE, DOG)))
+    return [curve, ed, crop_dir, reint]
 
 
 def cliped() -> list[Dir]:
-    base = "2.1-search/2.1.3-cliped"
+    base = "2-search/2.2-cliped"
     # cliped is a dead end: what it forwards goes nowhere, and only its
-    # reintegration producer sends tiles over the network
-    edge = [("vehicle.rgb", "local.rescale"), ("local.rescale", "local.cliped"),
-            ("local.cliped.reintegration", "local.webp_encoder"), ("local.webp_encoder", "remote.rx_metrics"),
-            ("remote.rx_metrics", "remote.webp_decoder")]
-    # Without learning there is no verifier (the VLM rejected nearly every small
-    # target): what cliped sends is the result
+    # reintegration producer sends tiles over the network. No rescale: every
+    # source is at most 1280x720 already (sard 640x640, mobdrone 1280x674,
+    # mmla 1280x676), and rescale stretched the ones that aren't 16:9
+    edge = [("vehicle.rgb", "local.cliped"), ("local.cliped.reintegration", "local.webp_encoder"),
+            ("local.webp_encoder", "remote.rx_metrics"), ("remote.rx_metrics", "remote.webp_decoder")]
     plain_flow = flow_toml([*edge, ("remote.webp_decoder", "remote.sink_metrics")],
-        "rgb -> rescale (720p) -> cliped (a dead end); "
+        "rgb -> cliped (a dead end); "
         "cliped.reintegration -> webp_encoder ==network==> rx_metrics -> webp_decoder -> sink_metrics")
-    # Learning needs the verifier's answers: its "no"s become cliped's backgrounds
     verified_flow = flow_toml([*edge, ("remote.webp_decoder", "remote.verifier"), ("remote.verifier", "remote.sink_metrics")],
-        "rgb -> rescale (720p) -> cliped (a dead end); "
-        "cliped.reintegration -> webp_encoder ==network==> rx_metrics -> webp_decoder -> verifier (VLM) -> sink_metrics")
+        "rgb -> cliped (a dead end); "
+        "cliped.reintegration -> webp_encoder ==network==> rx_metrics -> webp_decoder -> verifier (Qwen) -> sink_metrics")
 
-    def make(path, title, prompt: dict, learn: bool, sources, profiles, uploads=(), targets=ANYONE, question="",
-             edge="fermi", server="lambda2"):
+    text_prompt = {**{s: "person" for s in SEARCH}, "mmla": "African Wild Dog"}
+    image_prompt = {"field_search": "mannequin.jpeg", "mmla": "dog.jpg"}
+
+    def make(path, title, kind: str, learn: bool, sources, *, fail_classes, targets, image_mode: dict = None,
+             cliped_image_off: tuple = (), start_prompt: dict = None):
+        """With an image in `cliped_image_off`, cliped doesn't get the image:
+        it starts on `start_prompt[image]`, the verifier's description
+        (VERIFIER_TEXT), and follows the verifier's prompt heartbeat
+        (ignore_new off). Without that, cliped would drop every frame until
+        the first heartbeat, ~6 s into the video, or ~24 s when malicious cut
+        the link on the way. `image_mode` and `start_prompt` are keyed by
+        image, so a call mixing several images need not treat them alike."""
+        image_mode = image_mode or {}
+        start_prompt = start_prompt or {}
+        prompts = text_prompt if kind == "prompt" else image_prompt
+
         def fermi(src, pad):
+            args = {}
+            image = prompts[src.name]
+            cliped_image = kind == "prompt" or image not in cliped_image_off
+            if cliped_image:
+                args[kind] = image
+            elif start_prompt.get(image):
+                args["prompt"] = start_prompt[image]
+            tile, stride = TILE.get(src.name, (200, 150))
+            if (tile, stride) != (200, 150):
+                args.update(tile_size=tile, stride=stride)
+            args.update({"verifier": "verifier" if learn else "webp_decoder", "learn": learn})
+            if learn:
+                # Visual learning (visual_guard, propagate_s: on by default) with defer similar
+                args.update(ignore_new=False, defer_similar=True)
+            args.update({"log_sent": f"{LOG_DIR}/sent.csv", "log_scored": f"{LOG_DIR}/scored.csv", **SEND_QUEUE})
+            what = f"{kind} {image!r}" if cliped_image else \
+                f"{start_prompt[image]!r}, then the verifier's description of {image}"
             return [
                 drone(src, pad),
-                Service("rescale", "rescale", "engines/rescale", {"resolution": "720p"},
-                        comment="cliped's tiling is tuned for 720p"),
-                Service("cliped", "cliped", "engines/cliped", {
-                    **prompt, "verifier": "verifier" if learn else "webp_decoder", "learn": learn,
-                    "log_sent": f"{LOG_DIR}/sent.csv", "log_scored": f"{LOG_DIR}/scored.csv", **SEND_QUEUE},
-                    comment=f"CLIP edge filter, learning {'on' if learn else 'off'}; a tile is queued until "
-                            f"{'the verifier answers it' if learn else 'webp_decoder has it'}; logs each frame "
-                            "scored and each tile queued"),
+                Service("cliped", "clic_tile_search", "engines/clic", args,
+                        comment=f"CLIP edge filter, {what}, {tile} px tiles, "
+                                f"{'visual learning + defer similar' if learn else 'no learning'}; a tile is queued "
+                                f"until {'the verifier answers it' if learn else 'webp_decoder has it'}; logs each "
+                                "frame scored and each tile queued"),
                 webp_encoder(),
             ]
 
-        verifier = [Service("verifier", "verifier", "engines/cliped", {**prompt, **({"question": question} if question else {})},
-                            comment="The VLM (Ollama) that answers each tile, which cliped learns from")] if learn else []
-        return Dir(f"{base}/{path}", title, {"flow.toml": verified_flow if learn else plain_flow},
-                   [metrics("rx_metrics", True), WEBP_DECODER, *verifier, metrics("sink_metrics", False)],
-                   per_source(sources, profiles, fermi, targets=targets), list(uploads), edge=edge, server=server)
+        exps = per_source(sources, ALL_PROFILES, fermi, targets=targets, fail_classes=fail_classes)
+        if not learn:
+            return [Dir(f"{base}/{path}", title, {"flow.toml": plain_flow},
+                        [metrics("rx_metrics", True), WEBP_DECODER, metrics("sink_metrics", False)], exps,
+                        sorted({prompts[s] for s in sources if kind == "image"}))]
+        # The verifier takes the same prompt as cliped, so its config differs by
+        # prompt: lambda2.toml is shared by a directory, so a learning directory
+        # with several prompts is split into <path>/<prompt tag>/
+        out = []
+        groups: dict[str, list] = {}
+        for s in sources:
+            groups.setdefault(prompts[s], []).append(s)
+        for prompt, srcs in groups.items():
+            vargs = {kind: prompt}
+            mode = image_mode.get(prompt, "")
+            if mode:
+                vargs["image_mode"] = mode
+            verifier = Service("verifier", "verifier", "engines/clic", vargs,
+                               comment=f"Qwen3-VL (Ollama) answers each tile for {kind} {prompt!r}"
+                                       f"{f' (image_mode {mode})' if mode else ''}; its no's become "
+                                       "cliped's backgrounds")
+            tag = Path(prompt).stem.lower().replace(" ", "_")
+            sub = f"{base}/{path}/{tag}" if len(groups) > 1 else f"{base}/{path}"
+            out.append(Dir(sub, f"{title}: {', '.join(srcs)}", {"flow.toml": verified_flow},
+                           [metrics("rx_metrics", True), WEBP_DECODER, verifier, metrics("sink_metrics", False)],
+                           [e for e in exps if e.source.name in srcs],
+                           [prompt] if kind == "image" else []))
+        return out
 
-    text = {"prompt": "person"}
-    mannequin = {"image": "mannequin.jpeg"}
-    dog_image = {"image": "dog.jpg"}
-    dog_text = {"prompt": "African wild dog"}
-    # The verifier's generic image question passes ~4 in 10 zebra tiles for dog.jpg; this one, for an animal,
-    # kept 30/30 dog tiles and passed 0/120 onager, zebra, giraffe and empty ones
-    animal_question = (
-        "Image 1 is a reference photo of an animal, taken from the ground. Image 2 is a low-resolution tile cut from "
-        "an aerial drone photo, seen from far above. Animals in the tile are small and will never look exactly like the "
-        "reference, so judge whether any animal in image 2 is the same kind of animal as image 1, not the same "
-        "individual. Other kinds of animals may appear, and many tiles have no animal at all. Answer with only yes or no.")
+    # malicious cuts on whatever is sought: people, dogs in mmla
+    def sought(src):
+        return (DOG,) if src.name == "mmla" else (L.PERSON,)
+
     return [
-        make("2.1.3.1-cliped-text", '2.1.3.1 cliped, text prompt "person", no learning', text, False, SEARCH5, ALL_PROFILES),
-        make("2.1.3.2-cliped-text-learning", '2.1.3.2 cliped, text prompt "person", learning', text, True, SEARCH5,
-             ALL_PROFILES),
-        # Only the mannequin counts: people are what it should not send
-        make("2.1.3.3-cliped-image-mannequin", "2.1.3.3 cliped, image prompt mannequin.jpeg, no learning", mannequin, False,
-             VIDEOS3, ALL_PROFILES, ["mannequin.jpeg"], targets=(L.MANNEQUIN,)),
-        make("2.1.3.4-cliped-image-mannequin-learning", "2.1.3.4 cliped, image prompt mannequin.jpeg, learning",
-             mannequin, True, VIDEOS3, ALL_PROFILES, ["mannequin.jpeg"], targets=(L.MANNEQUIN,)),
-        make("2.1.3.5-cliped-wildlife-dog", "2.1.3.5 cliped, image prompt dog.jpg, no learning, MMLA", dog_image, False,
-             ("mmla",), DEFAULT_PROFILES, ["dog.jpg"], targets=("dog",)),
-        make("2.1.3.6-cliped-wildlife-dog-text", '2.1.3.6 cliped, text prompt "African wild dog", no learning, MMLA',
-             dog_text, False, ("mmla",), DEFAULT_PROFILES, targets=("dog",)),
-        make("2.1.3.7-cliped-wildlife-dog-learning", "2.1.3.7 cliped, image prompt dog.jpg, learning, MMLA", dog_image,
-             True, ("mmla",), DEFAULT_PROFILES, ["dog.jpg"], targets=("dog",), question=animal_question),
-        make("2.1.3.8-cliped-wildlife-dog-text-learning", '2.1.3.8 cliped, text prompt "African wild dog", learning, MMLA',
-             dog_text, True, ("mmla",), DEFAULT_PROFILES, targets=("dog",)),
-        # 2.1.3.2 on the S&R flight, on heisenberg and lambda instead of fermi and
-        # lambda2; malicious is left out until sandr_test is labeled
-        make("2.1.3.9-sandr-cliped-text-learning",
-             '2.1.3.9 cliped, text prompt "person", learning, S&R flight (heisenberg, lambda)', text, True,
-             ("sandr_test",), ALL_PROFILES, edge="heisenberg", server="lambda"),
+        *make("2.2.1-cliped-text",
+              '2.2.1 cliped, text prompt ("person"; "African Wild Dog" on mmla), 140 px tiles on nomad, no learning',
+              "prompt", False, CLIP_SEARCH, fail_classes=sought, targets=ANYONE),
+        *make("2.2.2-cliped-text-learning",
+              "2.2.2 cliped, text prompt, visual learning + defer similar, Qwen verifier with the same prompt",
+              "prompt", True, CLIP_SEARCH, fail_classes=sought, targets=ANYONE),
+        # Only the reference mannequin is labeled, so only it counts
+        # Only the reference mannequin or dog.jpg's own dog is labeled, so only those count
+        *make("2.2.3-cliped-image-learning",
+              "2.2.3 cliped following the verifier's description of an image (mannequin.jpeg, descriptive; "
+              "dog.jpg, class, the default), visual learning + defer similar",
+              "image", True, ("field_search", "mmla"),
+              fail_classes=lambda src: (DOG,) if src.name == "mmla" else (L.MANNEQUIN,),
+              targets=(L.MANNEQUIN, DOG),
+              image_mode={"mannequin.jpeg": "descriptive"},
+              cliped_image_off=("mannequin.jpeg",),
+              start_prompt={"mannequin.jpeg": VERIFIER_TEXT["mannequin.jpeg"]}),
     ]
 
-# The verifier's live directory on lambda2 (in its files directory): the
-# headless GCS inference writes prompt.txt there, the verifier reads it
-VERIFIER_LIVE = "verifier_live"
-# The prompt box_rerank and its verifier start on, before inference names the
-# tracked person: one the person in the red hoodie isn't, so inference's check
-# of the box it tracks says no and it writes its description instead
-START_PROMPT = "moving"
-# person_track's clips: (when the red hoodie first appears, the clip's
-# length), in seconds of the clip
-TRACKING = {"person_track_1": (31.2, 220.0)}
-# The length of the inference's sections (its default is 15 s): it analyzes a
-# section once it ends
-SECTION_S = 5.0
-# From the hoodie appearing to box_rerank switching to the prompt the GCS
-# inferred. With 15 s sections it was 18.8 s on person_track_1 (2026-11-18):
-# the hoodie at 31.2 s, the section ending at ~45.7 s, its analysis taking
-# 5.2 s, and box_rerank switching at 50.0 s. With 5 s sections it was 15.7 s:
-# the hoodie at 31.2 s, the section ending at ~35 s, its analysis taking 8.3 s
-# (the vision request 6.4 s), the prompt written at ~43.3 s, and box_rerank
-# switching at 46.9 s
-PROMPT_LATENCY_S = 15.7
-# The outage starts this long after the prompt reaches box_rerank, and lasts
-# to the clip's end
-OUTAGE_AFTER_S = 5.0
 
+def smart_search() -> list[Dir]:
+    base = "2-search/2.2-cliped/2.2.4-smart-search"
+    # box_rerank is a dead end for the frame path; only its reintegration producer sends crops. Its own
+    # candidates come from yolo's objectness proposals, not a dedicated detector-crop stage
+    edge = [("vehicle.rgb", "local.yolo"), ("vehicle.rgb", "local.box_rerank"),
+            ("local.box_rerank.reintegration", "local.webp_encoder"),
+            ("local.webp_encoder", "remote.rx_metrics"), ("remote.rx_metrics", "remote.webp_decoder"),
+            ("remote.webp_decoder", "remote.verifier"), ("remote.verifier", "remote.sink_metrics")]
+    flow = flow_toml(edge, "rgb -> yolo (objectness proposals), box_rerank (reranks them); "
+                            "box_rerank.reintegration -> webp_encoder ==network==> rx_metrics -> webp_decoder -> "
+                            "verifier (Qwen) -> sink_metrics")
 
-def inference() -> list[Dir]:
-    """3.1: the headless GCS mission inference over the drone's H.264, with the
-    cliped tracking framework (box_rerank and its verifier) on the side."""
-    edges = [
-        ("vehicle.rgb", "local.yolo"), ("vehicle.rgb", "local.box_rerank"), ("vehicle.rgb", "local.box_log"),
-        ("vehicle.rgb", "local.h264_encoder"),
-        # One copy of the H.264 crosses the link; h264_rx fans it out on lambda2
-        ("local.h264_encoder", "remote.h264_rx"),
-        ("remote.h264_rx", "remote.inferred_mission"),
-        ("remote.h264_rx", "remote.h264_decoder"), ("remote.h264_decoder", "remote.detection"),
-        # Reintegration: WebP, to the verifier only; never to the GCS
-        ("local.box_rerank.reintegration", "local.webp_encoder"), ("local.webp_encoder", "remote.rx_metrics"),
-        ("remote.rx_metrics", "remote.webp_decoder"), ("remote.webp_decoder", "remote.verifier")]
-    flow = flow_toml(edges,
-        "rgb -> yolo (COCO), box_rerank, box_log (box_rerank's boxes), h264_encoder (fermi); "
-        "h264_encoder ==network==> h264_rx -> inferred_mission (headless GCS) and h264_decoder -> detection "
-        "(RF-DETR, lambda2); box_rerank.reintegration -> webp_encoder ==network==> rx_metrics -> webp_decoder -> "
-        "verifier (lambda2)")
+    text_prompt = {**{s: "person" for s in (*NOMAD, *MOBDRONE)}, "mmla": "African Wild Dog"}
+
+    def sought(src):
+        return (DOG,) if src.name == "mmla" else (L.PERSON,)
 
     def fermi(src, pad):
+        prompt = text_prompt[src.name]
+        cls = DOG if src.name == "mmla" else L.PERSON
         return [
             drone(src, pad),
-            # The stock COCO YOLO26-S at 640x384, at a low confidence so box_rerank sees the unsure boxes too
-            qnn(confidence=0.25, early_discard=False, model=YOLO26_SIZES["stock_s"]),
-            Service("box_rerank", "box_rerank", "engines/cliped", {
-                "detector": "yolo", "verifier": "verifier", "class": "person", "prompt": START_PROMPT,
-                "rank": "prompt", "confidence": 0.5, "gate": True, "ignore_new": False,
-                "log_candidates": f"{LOG_DIR}/candidates.csv", **SEND_QUEUE},
-                comment=f'Picks the tracked person among yolo\'s boxes; starts on "{START_PROMPT}" and follows the '
-                        "verifier's prompt heartbeat (ignore_new off), so the prompt inference writes; logs "
-                        "every candidate"),
-            Service("box_log", "detection-log", "engines/detection-log", {
-                "detector": "box_rerank", "images": False, "csv": f"{LOG_DIR}/boxes.csv"},
-                comment="Logs the box box_rerank reports on each frame; no images"),
-            Service("h264_encoder", "encoder", "defaults/h264", {
-                "decoder_name": "h264_decoder",
-                "converter": "qtivtransform ! video/x-raw(memory:GBM),format=NV12",
-                "encoder": "qtic2venc control-rate=VBR-CFR target-bitrate=1500000 b-frames=0 idr-interval=30",
-            }, environment="native",
-                comment="The Tachyon's hardware H.264 encoder at 1.5 Mbps (VBR), under outage's 2-3 Mbps"),
+            qnn(0.64, person=False, classes=["object"], model=PF_OBJ_MODEL, nms_iou_threshold=0.7),
+            Service("box_rerank", "clic_smart_search", "engines/clic", {
+                "detector": "yolo", "verifier": "verifier", "class": cls, "classes": ["object"],
+                "prompt": prompt, "max_candidates": 5,
+                # dynamic embed for everything (the plan's own words): context-scaled with a floor, not a
+                # fixed size; the verifier crop is always exactly verify_side, the engine's only mode now
+                "embed_mode": "dynamic", "min_embed_side": 64, "verify_side": 160,
+                "veto_jump": True, "repeat_matches": 10, "repeat_window": 5.0,
+                "prompt_filter": True, "min_prompt_score": 0.0, "dedupe_overlap": 0.8,
+                "log_candidates": f"{LOG_DIR}/candidates.csv", "log_answers": f"{LOG_DIR}/answers.csv",
+                **SEND_QUEUE},
+                comment=f"clic_smart_search: the 5 most object-like proposals of each frame, embedded by CLIP "
+                        f"(dynamic embed), reranked against {prompt!r}; Qwen verifier with the same prompt; "
+                        "every unvetoed candidate is queued, confirmed or not"),
             webp_encoder(),
         ]
 
-    exps = []
-    for name, (appears, length) in TRACKING.items():
-        src = SOURCES[name]
-        at = round(appears + PROMPT_LATENCY_S + OUTAGE_AFTER_S, 1)
-        exps.append(Exp(name, src, ("outage",), fermi(src, True), lossy=True, trials=1, targets=(L.PERSON,),
-                        outage=[[at, round(length - at, 1)]],
-                        outage_note=f"{OUTAGE_AFTER_S:g} s after the inferred prompt reaches box_rerank (the hoodie "
-                                    f"appears at {appears:g} s, +{PROMPT_LATENCY_S:g} s) to the video's end",
-                        hooks={"end": ["sh", "-c", (
-                            # The verifier's last prompt into the trial: the crop of the
-                            # tracked box the GCS wrote (prompt.jpg), its distractors
-                            # (d<N>.jpg), the verifier's text of it (description.txt), and
-                            # any text prompt; cleared, so the next trial starts from the args
-                            f'd={FILES}/{VERIFIER_LIVE}; mkdir -p "$d"; '
-                            f'for p in "$d"/prompt.txt "$d"/prompt.jpg "$d"/prompt.jpeg "$d"/description.txt '
-                            f'"$d"/class.txt "$d"/d*.jpg; do [ -e "$p" ] && mv "$p" "$EXPERIMENT_TRIAL_DIR/verifier_${{p##*/}}"; done; '
-                            f'rm -f "$d"/replaced-*; true')]}))
-    gcs = Service("inferred_mission", "inferred_mission_headless", "defaults/gcs", {
-        "vehicle": "drone", "camera": "rgb", "flow": "inference_flow.toml",
-        "detector": "detection",
-        # The Track detector by its name in the planning flow, a template: {daemon}.{engine}
-        "local_detector": "fermi.box_rerank",
-        "verifier": "qwen3-vl:30b-a3b-instruct", "verifier_live_dir": f"{FILES}/{VERIFIER_LIVE}",
-        "auto_deploy": False,
-        "ai": {"inferred_mission": {"section_seconds": SECTION_S}}},
-        comment=f"The headless GCS mission inference: {SECTION_S:g} s sections at 1 fps, with RF-DETR's boxes; on Track, "
-                "checks the tracked box against the verifier's prompt and, if it isn't it, writes a "
-                "crop of it to the verifier's live prompt (prompt.jpg). No deploy: the fake drone can't fly")
-    lambda2 = [
-        metrics("h264_rx", True), gcs, H264_DECODER,
-        rfdetr(name="detection"),
-        metrics("rx_metrics", True), WEBP_DECODER,
-        Service("verifier", "verifier", "engines/cliped", {
-            "prompt": START_PROMPT, "question": "box", "min_side": 224, "live": VERIFIER_LIVE, "log_tiles": True,
-            "image_mode": "contrastive"},
-            comment="The VLM (Qwen3-VL 30B, Ollama) that answers box_rerank's crops; its prompt follows "
-                    f"{VERIFIER_LIVE}/prompt.jpg, the GCS's crop of the tracked box, which it describes by the "
-                    "colors and features that set it apart from the distractors the GCS writes beside it "
-                    "(d<N>.jpg; image_mode contrastive), not just its kind; the end hook moves them into the "
-                    "trial directory"),
-    ]
-    # The inference's planning flow, which binds Track to box_rerank: the same
-    # flow as a Flow Builder template, whose nodes are named by host
-    # ({daemon}.{engine}, {vehicle}.{stream}), not local./remote.
-    planning = "# The planning flow of 3.1's inference: flow.toml as a template, named by host\n" + flow
-    for prefix, host in (("vehicle", "drone"), ("local", "fermi"), ("remote", "lambda2")):
-        planning = planning.replace(f'"{prefix}.', f'"{host}.')
-    return [Dir("3.1-inference", "3.1 headless GCS mission inference, with cliped tracking (box_rerank), outage",
-                {"flow.toml": flow, "planning_flow.toml": planning}, lambda2, exps,
-                [("planning_flow.toml", "inference_flow.toml")],
-                results={"inference": (f"lambda2{FILES}/inferred_mission_headless/",
-                                       "The inference's runs: each section's record, frames and target.png")},
-                catalogs={"verifier": (f"lambda2{FILES}/*.verifier",
-                                       "The verifier's crops in (in/) and the ones it said yes to (out/)")})]
+    exps = per_source((*NOMAD, *MOBDRONE, "mmla"), ALL_PROFILES, fermi, targets=ANYONE, fail_classes=sought)
+
+    # The verifier's own config differs by prompt, so (as cliped's learning directories) this splits into
+    # <path>/<prompt tag>/ when there is more than one
+    groups: dict[str, list[Exp]] = {}
+    for e in exps:
+        groups.setdefault(text_prompt[e.source.name], []).append(e)
+    out = []
+    for prompt, group in groups.items():
+        verifier = Service("verifier", "verifier", "engines/clic", {"prompt": prompt, "question": "box", "min_side": 224},
+                           comment=f"Qwen3-VL (Ollama) answers whether the box drawn in red is {prompt!r}; its "
+                                   "answers are box_rerank's learning")
+        tag = prompt.lower().replace(" ", "_")
+        sub = f"{base}/{tag}" if len(groups) > 1 else base
+        out.append(Dir(sub, f"2.2.4 smart search (box_rerank), text prompt {prompt!r}, dynamic embed, Qwen "
+                            "verifier with the same prompt",
+                       {"flow.toml": flow},
+                       [metrics("rx_metrics", True), WEBP_DECODER, verifier, metrics("sink_metrics", False)],
+                       group))
+    return out
+
+
+# ---- 3 tracking -------------------------------------------------------------------------
+
+
+def box_log() -> Service:
+    return Service("box_log", "detection-log", "engines/detection-log", {
+        "detector": "box_rerank", "images": False, "csv": f"{LOG_DIR}/boxes.csv"},
+        comment="Logs the box box_rerank reports on each frame it decides, and when; no images")
+
+
+def box_rerank(args: dict, comment: str) -> Service:
+    return Service("box_rerank", "clic_box_rerank", "engines/clic", {
+        "detector": "yolo", "confidence": 0.5, "log_candidates": f"{LOG_DIR}/candidates.csv", **args, **SEND_QUEUE},
+        comment=comment)
+
+
+def tracking() -> list[Dir]:
+    base = "3-tracking"
+    track_edges = [("vehicle.rgb", "local.yolo"), ("vehicle.rgb", "local.box_rerank"), ("vehicle.rgb", "local.box_log")]
+    local_flow = flow_toml(track_edges, "rgb -> yolo, box_rerank (picks among yolo's boxes), box_log (its picks); "
+                                        "all on fermi, nothing sent")
+    learn_edges = [*track_edges, ("local.box_rerank.reintegration", "local.webp_encoder"),
+                   ("local.webp_encoder", "remote.rx_metrics"), ("remote.rx_metrics", "remote.webp_decoder"),
+                   ("remote.webp_decoder", "remote.verifier")]
+    learn_flow = flow_toml(learn_edges, "rgb -> yolo, box_rerank, box_log (fermi); box_rerank.reintegration -> "
+                                        "webp_encoder ==network (30 s)==> rx_metrics -> webp_decoder -> verifier (Qwen)")
+    dog = SOURCES["dog_track"]
+
+    def dog_yolo():
+        # Low confidence, so box_rerank sees the boxes YOLO is unsure of too
+        return qnn(0.25, early_discard=False, model=ROBODOG_MODEL, classes=[ROBODOG])
+
+    rerank = Dir(
+        f"{base}/3.2.1-box_rerank", '3.2.1 box_rerank, text prompt "a quadruped robotic dog", no verifier',
+        {"flow.toml": local_flow}, [],
+        per_source(("dog_track",), ("none",), lambda s, pad: [
+            drone(s, pad), dog_yolo(),
+            # box_rerank needs a verifier's name; none is in the flow (its
+            # reintegration has no edge), so it ranks by the prompt alone
+            box_rerank({"verifier": "verifier", "class": ROBODOG, "prompt": "a quadruped robotic dog"},
+                       "Reports the robotic dog box most like the prompt, among yolo's; no verifier in the flow"),
+            box_log()], targets=(ROBODOG,), trials=1, warmup=TRACK_WARMUP_S))
+
+    verifier_dog = Service("verifier", "verifier", "engines/clic", {
+        "image": "robodog.webp", "question": "box", "min_side": 224, "log_tiles": True},
+        comment="Qwen3-VL (Ollama) answers box_rerank's crops for robodog.webp (image_mode class, the default)")
+    learning = Dir(
+        f"{base}/3.2.2-box_rerank-learning", "3.2.2 box_rerank, image prompt robodog.webp, learning, Qwen verifier",
+        {"flow.toml": learn_flow},
+        [metrics("rx_metrics", True), WEBP_DECODER, verifier_dog],
+        per_source(("dog_track",), DEFAULT_PROFILES, lambda s, pad: [
+            drone(s, pad), dog_yolo(),
+            box_rerank({"verifier": "verifier", "class": ROBODOG, "prompt": VERIFIER_TEXT["robodog.webp"],
+                        "ignore_new": False, "defer_similar": True, "log_tiles": True},
+                       f"Reports the robotic dog box most like {VERIFIER_TEXT['robodog.webp']!r}, the verifier's "
+                       "text for robodog.webp, learning from the verifier; follows its prompt heartbeat "
+                       "(ignore_new off)"),
+            box_log(), webp_encoder()],
+            targets=(ROBODOG,), warmup=TRACK_WARMUP_S),
+        ["robodog.webp"])
+
+    # 3.3: one directory per person, as the verifier's reference differs
+    gating = []
+    for person, shirt, srcs in (("red", "red_shirt.png", ("tunnel_720p", "ric_back_720p")),
+                                ("gray", "gray_shirt.png", ("tunnel_gray_720p", "ric_back_gray_720p"))):
+        cls = f"{person} shirt"
+        verifier = Service("verifier", "verifier", "engines/clic", {
+            "image": shirt, "image_mode": "descriptive", "question": "box", "min_side": 224, "log_tiles": True},
+            comment=f"Qwen3-VL (Ollama) answers box_rerank's crops for {shirt}, described (image_mode descriptive) "
+                    "so it can tell this person from others")
+
+        def fermi(s, pad, shirt=shirt, cls=cls):
+            return [
+                drone(s, pad),
+                qnn(0.25, early_discard=False, model=TRACK_COCO_MODEL),
+                # The gate needs text, so the cutout is the verifier's: box_rerank
+                # starts on its description (image_mode descriptive) and follows its
+                # prompt heartbeat, whose class "a person" is the gate's own
+                box_rerank({"verifier": "verifier", "class": cls, "classes": [L.PERSON],
+                            "prompt": VERIFIER_TEXT[shirt], "gate": True, "learn_similarity": 0.95, "ignore_new": False, "defer_similar": True,
+                            "log_tiles": True},
+                           f"Reports the person the verifier's description of {shirt} fits, among yolo's people, "
+                           "gated (instance gating)"),
+                box_log(), webp_encoder()]
+
+        gating.append(Dir(
+            f"{base}/3.3-instance-gating/{person}", f"3.3 instance gating, image prompt {shirt}, Qwen verifier",
+            {"flow.toml": learn_flow}, [metrics("rx_metrics", True), WEBP_DECODER, verifier],
+            per_source(srcs, DEFAULT_PROFILES, fermi, targets=(cls,), warmup=TRACK_WARMUP_S),
+            [shirt]))
+    return [rerank, learning, *gating]
+
+
+
+def shortlist() -> list[Dir]:
+    """1 trial, normal profile only, on the 5 WiSARD shortlist sequences (snow, forest1-3, coast):
+    2.1.2-style YOLO early discard + crop, and 2.2.2-style cliped text-prompt + visual learning."""
+    crop_rx = [("local.webp_encoder", "remote.rx_metrics"), ("remote.rx_metrics", "remote.webp_decoder")]
+    log_edge = ("vehicle.rgb", "local.yolo_log")
+
+    def crop_fermi(s, pad):
+        return [drone(s, pad), qnn(SEARCH_CONF, model=SEARCH_XL_MODEL, classes=["person"]), yolo_log(),
+                crop("webp_decoder", "person"), webp_encoder()]
+
+    crop_dir = Dir(
+        "2-search/2.1-yolo/2.1.2-yolo-crop-shortlist",
+        "2.1.2 YOLO26-XL early discard + crop to the best person, WebP: WiSARD shortlist, normal, 1 trial",
+        {"flow.toml": flow_toml([("vehicle.rgb", "local.yolo"), ("local.yolo", "local.reduce"),
+                                 ("local.reduce", "local.webp_encoder"), *crop_rx, log_edge],
+                                "rgb -> yolo -> reduce (crop) -> webp_encoder ==network==> rx_metrics -> webp_decoder "
+                                "(lambda2); rgb -> yolo_log")},
+        [metrics("rx_metrics", True), WEBP_DECODER],
+        per_source(SHORTLIST, ("normal",), crop_fermi, targets=(L.PERSON,), trials=1))
+
+    edge = [("vehicle.rgb", "local.cliped"), ("local.cliped.reintegration", "local.webp_encoder"),
+            ("local.webp_encoder", "remote.rx_metrics"), ("remote.rx_metrics", "remote.webp_decoder")]
+    verified_flow = flow_toml([*edge, ("remote.webp_decoder", "remote.verifier"), ("remote.verifier", "remote.sink_metrics")],
+        "rgb -> cliped (a dead end); "
+        "cliped.reintegration -> webp_encoder ==network==> rx_metrics -> webp_decoder -> verifier (Qwen) -> sink_metrics")
+
+    def dt_fermi(src, pad):
+        args = {"prompt": "person", "verifier": "verifier", "learn": True,
+                "ignore_new": False, "defer_similar": True,
+                "log_sent": f"{LOG_DIR}/sent.csv", "log_scored": f"{LOG_DIR}/scored.csv", **SEND_QUEUE}
+        tile, stride = TILE.get(src.name, (200, 150))
+        if (tile, stride) != (200, 150):
+            args.update(tile_size=tile, stride=stride)
+        return [
+            drone(src, pad),
+            Service("cliped", "clic_tile_search", "engines/clic", args,
+                    comment="CLIP edge filter, prompt 'person', 200 px tiles, visual learning + defer similar; "
+                            "a tile is queued until the verifier answers it; logs each frame scored and each "
+                            "tile queued"),
+            webp_encoder(),
+        ]
+
+    verifier = Service("verifier", "verifier", "engines/clic", {"prompt": "person"},
+                       comment="Qwen3-VL (Ollama) answers each tile for prompt 'person'; its no's become "
+                               "cliped's backgrounds")
+
+    dt_dir = Dir(
+        "2-search/2.2-cliped/2.2.2-cliped-text-learning-shortlist",
+        "2.2.2 cliped, text prompt 'person', visual learning + defer similar, Qwen verifier: "
+        "WiSARD shortlist, normal, 1 trial",
+        {"flow.toml": verified_flow},
+        [metrics("rx_metrics", True), WEBP_DECODER, verifier, metrics("sink_metrics", False)],
+        per_source(SHORTLIST, ("normal",), dt_fermi, targets=ANYONE, fail_classes=lambda src: (L.PERSON,), trials=1))
+
+
+    edge2 = [("vehicle.rgb", "local.yolo"), ("vehicle.rgb", "local.box_rerank"),
+             ("local.box_rerank.reintegration", "local.webp_encoder"),
+             ("local.webp_encoder", "remote.rx_metrics"), ("remote.rx_metrics", "remote.webp_decoder"),
+             ("remote.webp_decoder", "remote.verifier"), ("remote.verifier", "remote.sink_metrics")]
+    ss_flow = flow_toml(edge2, "rgb -> yolo (objectness proposals), box_rerank (reranks them); "
+                               "box_rerank.reintegration -> webp_encoder ==network==> rx_metrics -> webp_decoder -> "
+                               "verifier (Qwen) -> sink_metrics")
+
+    def ss_fermi(src, pad):
+        return [
+            drone(src, pad),
+            qnn(0.64, person=False, classes=["object"], model=PF_OBJ_MODEL, nms_iou_threshold=0.7),
+            Service("box_rerank", "clic_smart_search", "engines/clic", {
+                "detector": "yolo", "verifier": "verifier", "class": L.PERSON, "classes": ["object"],
+                "prompt": "person", "max_candidates": 5,
+                "embed_mode": "dynamic", "min_embed_side": 64, "verify_side": 160,
+                "veto_jump": True, "repeat_matches": 10, "repeat_window": 5.0,
+                "prompt_filter": True, "min_prompt_score": 0.0, "dedupe_overlap": 0.8,
+                "log_candidates": f"{LOG_DIR}/candidates.csv", "log_answers": f"{LOG_DIR}/answers.csv",
+                **SEND_QUEUE},
+                comment="clic_smart_search: the 5 most object-like proposals of each frame, embedded by CLIP "
+                        "(dynamic embed), reranked against 'person'; Qwen verifier with the same prompt; "
+                        "every unvetoed candidate is queued, confirmed or not"),
+            webp_encoder(),
+        ]
+
+    ss_verifier = Service("verifier", "verifier", "engines/clic", {"prompt": "person", "question": "box", "min_side": 224},
+                          comment="Qwen3-VL (Ollama) answers whether the box drawn in red is 'person'; its "
+                                  "answers are box_rerank's learning")
+
+    ss_dir = Dir(
+        "2-search/2.2-cliped/2.2.4-smart-search-shortlist",
+        "2.2.4 smart search (box_rerank), text prompt 'person', dynamic embed, Qwen verifier: "
+        "WiSARD shortlist, normal, 1 trial",
+        {"flow.toml": ss_flow},
+        [metrics("rx_metrics", True), WEBP_DECODER, ss_verifier, metrics("sink_metrics", False)],
+        per_source(SHORTLIST, ("normal",), ss_fermi, targets=ANYONE, fail_classes=lambda src: (L.PERSON,), trials=1))
+
+    return [crop_dir, dt_dir, ss_dir]
 
 
 def all_dirs() -> list[Dir]:
-    return [*microbenchmarks(), *yolo(), *change_detection(), *cliped(), *inference()]
+    return [*yolo(), *cliped(), *smart_search(), *tracking(), *shortlist()]
 
 
 def main(argv=None):
@@ -869,21 +1046,23 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="print the directories and experiments, write nothing")
     parser.add_argument("--root", type=Path, default=LAB)
     args = parser.parse_args(argv)
+    total = 0
     for d in all_dirs():
         if args.list:
             print(d.path)
             for e in d.exps:
                 print(f"  {e.name:24} {','.join(e.profiles):45} {e.trials} trial(s)")
+                total += len(e.profiles)
             continue
         out = d.write(args.root)
         print(f"wrote {out.relative_to(L.REPO_ROOT)} ({len(d.exps)} experiments)")
+    if args.list:
+        print(f"{total} profile runs (trials each)")
     for w in sorted(WARNINGS):
         print(w)
     for s in SOURCES.values():
         if s.labels is None:
-            print(f"note: labels/{s.name}.json is missing: P/R can't be scored"
-                  f"{', and the fallback failpoints are used' if s.fallback_failpoints else ''}"
-                  f"{'; field needs it for malicious and the grace' if s.name == 'field' else ''}")
+            print(f"note: labels/{s.label or s.name}.json is missing: it can't be scored or given malicious failpoints")
 
 
 if __name__ == "__main__":

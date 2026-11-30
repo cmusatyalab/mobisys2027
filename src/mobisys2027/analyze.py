@@ -68,7 +68,7 @@ from mobisys2027 import lab as LAB
 from mobisys2027 import labels as L
 
 LAB_ROOT = L.REPO_ROOT / "lab"
-TOPS = ("1.1-quality", "1.2-microbenchmarks", "2.1-search")
+TOPS = ("1-bench", "2-search", "3-tracking")
 
 
 def results_dir(top: str) -> Path:
@@ -88,10 +88,22 @@ OVERLAP = 0.3
 MBPS_BYTES = 1_000_000 / 8
 
 SECTIONS = {
-    "1.1-quality": "1.1 quality",
-    "1.2-microbenchmarks": "1.2 microbenchmarks",
-    "2.1-search": "2.1 search",
+    "1-bench": "1 bench",
+    "2-search": "2 search",
+    "3-tracking": "3 tracking",
 }
+# NDCR (NIST): P_miss + C_FA / (C_miss * R_target) * R_FA, R_target the
+# dataset's own occurrences per hour, R_FA false alarms (delivered items with
+# no target) per hour. The hours cancel: P_miss + FA / (C_MISS / C_FA * occurrences).
+# C_FA = C_FA_UNIT * BW_FP, BW_FP the average size of this trial's own false positives
+# in units of 100KB (so a false alarm costs more to weigh against a miss the more
+# bandwidth it actually used; 0 when there are none, which also zeroes the term it
+# multiplies). 100KB, with C_MISS=10, makes a miss worth exactly 1MB of false alarms
+C_MISS, C_FA_UNIT = 10.0, 1.0
+# ndcr_dup: NDCR with repeat sends penalized, P_miss + (FA + DUP_W * repeats) /
+# (C_MISS / C_FA * occurrences), repeats being the target items beyond the
+# first of each found occurrence (the user's w = 0.1)
+DUP_W = 0.1
 
 
 # ---- reading a trial ------------------------------------------------------------------
@@ -208,7 +220,9 @@ def holds_target(item: Item, labels: L.Labels, targets) -> bool:
 
 
 # Sources whose frames are consecutive, so a target shows up as a run of frames
-OCCURRENCE_SOURCES = {"parkinglot", "traintrack", "street", "wisard", "mmla"}
+OCCURRENCE_SOURCES = {"parkinglot", "traintrack", "street", "mmla", "mmla_3min",
+                      "snow", "forest1", "forest2", "forest3", "coast",
+                      *(f"nomad{i}" for i in range(1, 6)), *(f"mobdrone{i}" for i in range(1, 4)), "field_search"}
 # Gaps in a run up to this long (a target briefly occluded, or missed by the
 # labels) don't split it into two occurrences
 OCCURRENCE_GAP_S = 1.0
@@ -216,11 +230,15 @@ OCCURRENCE_GAP_S = 1.0
 
 def occurrences(labels: L.Labels, targets) -> list[tuple[int, int]]:
     """The runs of frames holding one of `targets`, as (first, last), with
-    gaps of up to OCCURRENCE_GAP_S merged."""
-    gap = max(1, round(OCCURRENCE_GAP_S * (labels.fps or 1)))
+    gaps of up to OCCURRENCE_GAP_S merged (or the labels' own
+    occurrence_gap_frames)."""
+    gap = labels.occurrence_gap_frames
+    if gap is None:
+        gap = max(1, round(OCCURRENCE_GAP_S * (labels.fps or 1)))
     runs: list[list[int]] = []
     for f in sorted(f for f, bs in labels.boxes.items() if any(b[0] in targets for b in bs)):
-        if runs and f - runs[-1][1] <= gap + 1:
+        # an ignored frame in between always splits: either side is a different occurrence
+        if runs and f - runs[-1][1] <= gap + 1 and not any(g in labels.ignore for g in range(runs[-1][1] + 1, f)):
             runs[-1][1] = f
         else:
             runs.append([f, f])
@@ -235,6 +253,8 @@ def score(items: list[Item], labels: L.Labels | None, targets, processed: set[in
         return {}
     seen, uniq = set(), []
     for it in items:
+        if it.frame in labels.ignore:  # not scored, as a hit or a false alarm
+            continue
         key = (it.frame, it.box)
         if key not in seen:
             seen.add(key)
@@ -250,6 +270,20 @@ def score(items: list[Item], labels: L.Labels | None, targets, processed: set[in
         hit = sum(any(a <= f <= b for f in found) for a, b in runs)
         occ = {"occurrences_found": hit, "occurrences": len(runs),
                "occurrence_recall": hit / len(runs) if runs else math.nan}
+        if runs:
+            false_alarms = len(uniq) - sum(hits)
+            # BW_FP: this trial's own false positives' average size, in MB; 0 (so c_fa is
+            # too) when there are none, since mean() of an empty list is nan, not a weight to
+            # multiply false_alarms=0 by
+            fp_bytes = [it.bytes for it, h in zip(uniq, hits) if not h]
+            bw_fp = mean(fp_bytes) / 1e5 if fp_bytes else 0.0
+            c_fa = C_FA_UNIT * bw_fp
+            occ["ndcr"] = (1 - hit / len(runs)) + c_fa * false_alarms / (C_MISS * len(runs))
+            occ["bw_fp_100kb"] = bw_fp
+            tp_frames = [it.frame for it, h in zip(uniq, hits) if h]
+            repeats = sum(max(0, sum(a <= f <= b for f in tp_frames) - 1) for a, b in runs)
+            occ["repeats"] = repeats
+            occ["ndcr_dup"] = occ["ndcr"] + c_fa * DUP_W * repeats / (C_MISS * len(runs))
     return occ | {
         "effective_recall": len(found & seen_targets) / len(seen_targets) if seen_targets else math.nan,
         "precision": sum(hits) / len(uniq) if uniq else math.nan,
@@ -257,6 +291,7 @@ def score(items: list[Item], labels: L.Labels | None, targets, processed: set[in
         "uot": sum(it.bytes for it, hit in zip(uniq, hits) if hit) / total if total else math.nan,
         "items": len(uniq),
         "tp_items": sum(hits),
+        "fp_items": len(uniq) - sum(hits),
     }
 
 
@@ -295,6 +330,9 @@ def trial_metrics(trial: Trial, labels: L.Labels | None, targets, video_s: float
             m["verified_effective_recall"] = v["effective_recall"]
             if "occurrence_recall" in v:
                 m["verified_occurrence_recall"] = v["occurrence_recall"]
+            for k in ("ndcr", "ndcr_dup", "tp_items", "fp_items"):
+                if k in v:
+                    m[f"verified_{k}"] = v[k]
     if trial.played:
         m["processed_frac"] = len(trial.processed & trial.played) / len(trial.played)
     stats = read_csv(next(trial.path.parent.glob("stats_*.csv"), Path("-")))
@@ -319,11 +357,14 @@ class Row:
 
 
 COLUMNS = ["throughput_fps", "latency_mean_ms", "latency_median_ms", "latency_p95_ms",
-           "local_throughput_fps", "local_latency_mean_ms", "local_latency_p95_ms",
-           "power_mean_w", "power_median_w", "power_p95_w", "bytes", "netsim_bytes", "frac_1mbps", "uot",
-           "precision", "recall", "effective_recall", "processed_frac", "verified_precision", "verified_recall",
-           "verified_effective_recall", "occurrences_found", "occurrences", "occurrence_recall",
-           "verified_occurrence_recall", "items", "tp_items"]
+           "power_mean_w", "power_median_w", "power_p95_w", "bytes", "netsim_bytes",
+           "ndcr", "ndcr_dup", "bw_fp_100kb", "repeats", "precision", "recall", "effective_recall", "occurrences_found", "occurrences",
+           "occurrence_recall", "items", "tp_items", "fp_items",
+           "verified_ndcr", "verified_ndcr_dup", "verified_precision", "verified_recall", "verified_effective_recall",
+           "verified_occurrence_recall", "verified_tp_items", "verified_fp_items", "processed_frac",
+           # tracking (3.x), from scripts/score_tracking.py
+           "track_precision", "track_recall", "track_coverage", "track_fps", "track_latency_p50_ms",
+           "track_latency_p95_ms", "track_boxes", "track_false_positives"]
 
 
 def collect(d: LAB.Dir) -> list[Row]:
@@ -335,7 +376,8 @@ def collect(d: LAB.Dir) -> list[Row]:
         for profile in e.profiles:
             run = base / e.name / profile
             trials = sorted(run.glob("trial_*")) if run.is_dir() else []
-            per = [trial_metrics(Trial(t), labels, e.targets, video_s) for t in trials]
+            per = [trial_metrics(Trial(t), labels, e.targets, video_s) | tracking_metrics(t, labels, d)
+                   for t in trials]
             per = [p for p in per if p]
             if not per:
                 continue
@@ -346,6 +388,24 @@ def collect(d: LAB.Dir) -> list[Row]:
                     agg[c] = (mean(vals), statistics.stdev(vals) if len(vals) > 1 else 0.0)
             rows.append(Row(d.path, e.name, e.source.name, profile, len(per), agg))
     return rows
+
+
+def tracking_metrics(trial: Path, labels, d) -> dict:
+    """A 3.x trial's box_rerank picks, scored by scripts/score_tracking.py."""
+    if not d.path.startswith("3-") or labels is None:
+        return {}
+    import importlib.util
+    import types
+    spec = importlib.util.spec_from_file_location("score_tracking", L.REPO_ROOT / "scripts" / "score_tracking.py")
+    st = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(st)
+    r = st.score(trial, labels, types.SimpleNamespace(clock_offset_ms=0.0, cls=None, iou=0.3))
+    if r is None:
+        return {}
+    c = r["counts"]
+    return {"track_precision": r["precision"], "track_recall": r["recall"], "track_coverage": r["coverage"],
+            "track_fps": r["fps"], "track_latency_p50_ms": r["lat p50"], "track_latency_p95_ms": r["lat p95"],
+            "track_boxes": float(c["reported"]), "track_false_positives": float(c["fp"])}
 
 
 def fmt(v):
@@ -556,7 +616,7 @@ def recall_curve_figures(d: LAB.Dir) -> list[Path]:
         handles = ax.get_legend_handles_labels()[0] + ax2.get_legend_handles_labels()[0]
         ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, 1.22), ncol=4, frameon=False,
                   fontsize=7, handlelength=1.2, columnspacing=0.8)
-        name = f"2.1.1.2-recall-curve-{src}"
+        name = f"2.1.1-recall-curve-{src}"
         fig.savefig(fig_path(name, "pdf"))
         plt.close(fig)
         (fig_path(name, "tex")).write_text(recall_curve_tex(pts))
@@ -591,12 +651,14 @@ def recall_curve_tex(pts) -> str:
     ])
 
 
-def profile_bar_figures(d: LAB.Dir, rows: list[Row], metrics=("recall", "effective_recall", "occurrence_recall", "precision", "uot", "frac_1mbps")) -> list[Path]:
+def profile_bar_figures(d: LAB.Dir, rows: list[Row], metrics=("ndcr", "recall", "occurrence_recall", "precision", "bytes", "fp_items", "verified_ndcr", "verified_recall", "verified_precision")) -> list[Path]:
     """For a search subsection: each metric by profile, a group of bars per
     source."""
     plt = setup_matplotlib()
     out = []
-    num = d.path.rsplit("/", 1)[-1]
+    # e.g. 2.2.3-cliped-image-learning-mannequin for .../2.2.3-cliped-image-learning/mannequin
+    parts = d.path.split("/")
+    num = "-".join(parts[parts.index(next(x for x in parts if x[:1].isdigit() and x.count(".") >= 2)):])
     for metric in metrics:
         data: dict[str, dict[str, tuple]] = {}
         for r in rows:
@@ -685,21 +747,14 @@ def main(argv=None):
     dirs = LAB.all_dirs()
     rows_by_dir = {d.path: collect(d) for d in dirs}
     written = []
-    for top in ("1.2-microbenchmarks", "2.1-search"):
+    for top in ("2-search", "3-tracking"):
         group = [d for d in dirs if d.path.startswith(top)]
         written.append(write_section_csv(top, group, rows_by_dir))
     if not args.no_figs:
-        if args.quality.is_file():
-            written += quality_figures(args.quality)
-        if args.latency.is_file():
-            written += latency_figures(args.latency)
-        else:
-            print(f"no {args.quality}: skipping the 1.1.1 figures")
-        written += micro_figures([r for d in dirs if d.path.startswith("1.2") for r in rows_by_dir[d.path]])
         for d in dirs:
-            if d.path.endswith("2.1.1.2-yolo-recall-curve"):
+            if d.path.endswith("2.1.1-yolo-recall-curve"):
                 written += recall_curve_figures(d)
-            elif d.path.startswith("2.1"):
+            elif d.path.startswith("2-search"):
                 written += profile_bar_figures(d, rows_by_dir[d.path])
     for p in written:
         print(f"wrote {p.relative_to(L.REPO_ROOT)}")

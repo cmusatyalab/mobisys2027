@@ -72,6 +72,12 @@ class Labels:
     height: int = 0
     names: list[str] = field(default_factory=list)
     boxes: dict[int, list[Box]] = field(default_factory=dict)
+    # Frames left out of scoring (NOMAD's review: the actor's state there is unclear); an occurrence
+    # never spans one: either side of an ignored stretch is a different occurrence
+    ignore: set[int] = field(default_factory=set)
+    # The longest run of frames without the target that still joins two stretches into one occurrence
+    # (analyze.occurrences); None: analyze's default, 1 s. NOMAD's is 1 frame: any longer gap is a new one
+    occurrence_gap_frames: int | None = None
 
     @property
     def name(self) -> str:
@@ -116,6 +122,10 @@ class Labels:
         }
         if self.names:
             out["names"] = self.names
+        if self.ignore:
+            out["ignore"] = sorted(self.ignore)
+        if self.occurrence_gap_frames is not None:
+            out["occurrence_gap_frames"] = self.occurrence_gap_frames
         out["boxes"] = {
             str(f): [[b[0], *(round(v, 5) for v in b[1:])] for b in boxes]
             for f, boxes in sorted(self.boxes.items())
@@ -135,6 +145,9 @@ class Labels:
             height=int(data.get("height", 0)),
             names=list(data.get("names", [])),
             boxes={int(f): [(b[0], *map(float, b[1:5])) for b in boxes] for f, boxes in data.get("boxes", {}).items()},
+            ignore={int(f) for f in data.get("ignore", [])},
+            occurrence_gap_frames=(int(data["occurrence_gap_frames"])
+                                   if data.get("occurrence_gap_frames") is not None else None),
         )
 
     def save(self, path: Path | None = None) -> Path:

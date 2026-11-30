@@ -15,3 +15,8 @@ earlier `yolo26-coco-qnn` and `yolo26-dog-qnn` copies), and `libs640_v26_quant.s
 | `pipeline_*` | lab `1.2-microbenchmarks/1.2.4-local-yolo26-sizes`: parkinglot, YOLO on fermi, nothing sent, 3 trials; boxes at confidence 0.5, all classes |
 
 The coco81 models have pipeline numbers only: the gRPC inference server only reads 80-class output.
+
+`yoloe-26x-seg.pt` (YOLOE-26X, 2026-11-24) ran on lambda2's RTX 4090 in FP32, not on fermi: the same client,
+experiments and datasets, against vartether-exps' `server_cpu.py` with a YOLOE option, prompted with the 80 COCO
+class names. Accuracy and inference only (no pipeline: it doesn't run on the drone); logs in `logs/lambda2_yoloe/`,
+setup in `/root/yolo_stats_yoloe` on lambda2.

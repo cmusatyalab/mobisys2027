@@ -1,0 +1,24 @@
+##### latency yoloe-26x-seg
+##### accuracy yoloe-26x-seg conf=0.001
+Per-class AP (only classes present in ground truth):
+person          AP50=0.641  mAP50-95=0.465  recall@0.50=0.701 (251/358)  precision@0.50=0.128 (251/1966)
+bicycle         AP50=0.592  mAP50-95=0.253  recall@0.50=0.627 (42/67)  precision@0.50=0.174 (42/241)
+car             AP50=0.796  mAP50-95=0.613  recall@0.50=0.892 (322/361)  precision@0.50=0.107 (322/3021)
+bus             AP50=1.000  mAP50-95=0.700  recall@0.50=1.000 (3/3)  precision@0.50=0.029 (3/102)
+truck           AP50=0.125  mAP50-95=0.084  recall@0.50=0.491 (28/57)  precision@0.50=0.038 (28/736)
+Overall mAP50:    0.6307
+Overall mAP50-95: 0.4232
+Overall recall@0.50: 0.7636 (646/846)
+Overall precision@0.50: 0.1065 (646/6066); 5491 boxes of classes not in the labels
+##### accuracy yoloe-26x-seg conf=0.5
+Per-class AP (only classes present in ground truth):
+person          AP50=0.499  mAP50-95=0.377  recall@0.50=0.525 (188/358)  precision@0.50=0.931 (188/202)
+bicycle         AP50=0.460  mAP50-95=0.207  recall@0.50=0.463 (31/67)  precision@0.50=0.912 (31/34)
+car             AP50=0.462  mAP50-95=0.400  recall@0.50=0.465 (168/361)  precision@0.50=0.955 (168/176)
+bus             AP50=1.000  mAP50-95=0.700  recall@0.50=1.000 (3/3)  precision@0.50=1.000 (3/3)
+truck           AP50=0.000  mAP50-95=0.000  recall@0.50=0.000 (0/57)  precision@0.50=0.000 (0/4)
+Overall mAP50:    0.4841
+Overall mAP50-95: 0.3368
+Overall recall@0.50: 0.4610 (390/846)
+Overall precision@0.50: 0.9308 (390/419); 110 boxes of classes not in the labels
+##### lambda2 yoloe done

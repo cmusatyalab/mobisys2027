@@ -60,8 +60,8 @@
   name = "box_rerank"
   type = "engine"
   [services.plugin]
-    package = "https://github.com/cmusatyalab/steeleagle_plugins//engines/cliped@v4_backend_rework"
-    plugin = "box_rerank"
+    package = "https://github.com/cmusatyalab/steeleagle_plugins//engines/clic@v4_backend_rework"
+    plugin = "clic_box_rerank"
     [services.plugin.args]
       class = "person"
       confidence = 0.5

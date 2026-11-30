@@ -13,6 +13,11 @@ Sources, all on fermi's HTP:
 - pipeline: lab 1.2.4-local-yolo26-sizes (parkinglot, YOLO on fermi, nothing
   sent, 3 trials): throughput, end-to-end latency, fermi's power, and the
   boxes each model reported (all classes, its confidence 0.5).
+
+Plus YOLOE-26X (yoloe-26x-seg.pt) on lambda2's RTX 4090, FP32 at 640 (logs/lambda2_yoloe/): the same client,
+accuracy and latency experiments and datasets, against vartether-exps' server_cpu.py with a YOLOE option
+(prompted with the 80 COCO class names, so its boxes carry the names the scoring expects). Its inference stage is
+ultralytics' own timer. No pipeline numbers: it doesn't run on the drone.
 """
 import csv
 import re
@@ -132,6 +137,30 @@ for p in pipeline:
                      "same network as the stock model of its size plus one class")
     r["notes"] = "; ".join(notes)
     rows.append(r)
+
+# YOLOE-26X on lambda2's GPU: accuracy and inference only
+YOLOE = "yoloe-26x-seg.pt"
+y_acc = parse_accuracy((LOGS / "lambda2_yoloe" / "accuracy_summaries_yoloe26x.txt").read_text())
+r = {"model": YOLOE, "family": "YOLOE (open vocabulary; 80 COCO names as text prompts)", "size": "x",
+     "input": "640x640"}
+for conf in ("0.001", "0.5"):
+    a = y_acc[("yoloe-26x-seg", conf)]
+    o, pe = a["overall"], a.get("person", {})
+    r.update({f"acc_conf{conf}_mAP50": o.get("mAP50"), f"acc_conf{conf}_mAP50_95": o.get("mAP50_95"),
+              f"acc_conf{conf}_precision": o.get("precision"), f"acc_conf{conf}_recall": o.get("recall"),
+              f"acc_conf{conf}_person_AP50": pe.get("AP50"), f"acc_conf{conf}_person_precision": pe.get("precision"),
+              f"acc_conf{conf}_person_recall": pe.get("recall")})
+    if conf == "0.5":
+        r["acc_conf0.5_other_class_boxes"] = o.get("other_class_boxes")
+    for c in CLASSES:
+        if c in a:
+            per_class.append({"model": YOLOE, "confidence": conf, "class": c, **a[c]})
+i = parse_inference(LOGS / "lambda2_yoloe" / "latency_yoloe26x.log")
+for k in ("mean", "median", "p95", "p99", "min", "max", "stdev"):
+    r[f"inference_{k}_ms"] = i.get(k)
+r["notes"] = ("lambda2 RTX 4090, FP32 (not the drone's HTP); inference = ultralytics' timer; "
+              "no pipeline numbers: not run on the drone")
+rows.append(r)
 
 with open(HERE / "yolo_stats.csv", "w", newline="") as f:
     w = csv.DictWriter(f, cols)

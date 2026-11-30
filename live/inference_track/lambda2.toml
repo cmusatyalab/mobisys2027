@@ -107,7 +107,7 @@
   name = "verifier"
   type = "engine"
   [services.plugin]
-    package = "https://github.com/cmusatyalab/steeleagle_plugins//engines/cliped@v4_backend_rework"
+    package = "https://github.com/cmusatyalab/steeleagle_plugins//engines/clic@v4_backend_rework"
     plugin = "verifier"
     [services.plugin.args]
       live = "verifier_live"

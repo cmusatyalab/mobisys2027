@@ -31,8 +31,8 @@
   name = "cliped"
   type = "engine"
   [services.plugin]
-    package = "https://github.com/cmusatyalab/steeleagle_plugins//engines/cliped@v4_backend_rework"
-    plugin = "cliped"
+    package = "https://github.com/cmusatyalab/steeleagle_plugins//engines/clic@v4_backend_rework"
+    plugin = "clic_tile_search"
     [services.plugin.args]
       prompt = "signs of human activity"
       verifier = "verifier"
